@@ -71,134 +71,47 @@ export default function Home() {
   };
 
   const removeSilence = async () => {
-    if (!video || !ffmpegRef.current) return;
+    if (!video) return;
     setProcessing(true);
-    setStatus("جاري تحليل الفيديو...");
-    setProgress(0);
+    setStatus("جاري إرسال البيانات ومعالجتها على السيرفر المحلي...");
+    setProgress(10); // Start progress
 
-    const ffmpeg = ffmpegRef.current;
-    const name = video.name;
-    const ext = name.split('.').pop();
-    const inputName = `input.${ext}`;
-    const outputName = `output.${ext}`;
-    let finalInputName = inputName;
-
-    await ffmpeg.writeFile(inputName, await fetchFile(video));
-
-    // Optional: Merge audio first
-    if (audio) {
-      setStatus("جاري دمج الصوت الجديد...");
-      const audioExt = audio.name.split('.').pop();
-      const audioName = `audio.${audioExt}`;
-      const mergedName = `merged.${ext}`;
-      await ffmpeg.writeFile(audioName, await fetchFile(audio));
-
-      await ffmpeg.exec([
-        "-i", inputName,
-        "-i", audioName,
-        "-map", "0:v",
-        "-map", "1:a",
-        "-c:v", "copy",
-        "-shortest",
-        mergedName
-      ]);
-      finalInputName = mergedName;
-    }
-
-    // 1. Detect silence
-    setStatus("جاري البحث عن مناطق الصمت...");
-    let silenceData: string[] = [];
-    ffmpeg.on("log", ({ message }) => {
-      if (message.includes("silence_start") || message.includes("silence_end")) {
-        silenceData.push(message);
+    try {
+      const formData = new FormData();
+      formData.append("video", video);
+      if (audio) {
+        formData.append("audio", audio);
       }
-    });
 
-    // We use a low threshold for silence detection
-    await ffmpeg.exec([
-      "-i", finalInputName,
-      "-af", "silencedetect=noise=-30dB:d=0.5",
-      "-f", "null",
-      "-"
-    ]);
+      // Simulate progress for a better experience while waiting for the API
+      const progressInterval = setInterval(() => {
+        setProgress(prev => (prev < 90 ? prev + 5 : prev));
+      }, 1000);
 
-    // 2. Parse silence data
-    setStatus("جاري قص الأجزاء الصامتة...");
+      const response = await fetch("/api/process", {
+        method: "POST",
+        body: formData,
+      });
 
-    const pauses: { start: number; end: number }[] = [];
-    let currentStart: number | null = null;
+      clearInterval(progressInterval);
 
-    silenceData.forEach(line => {
-      const startMatch = line.match(/silence_start: ([\d.]+)/);
-      const endMatch = line.match(/silence_end: ([\d.]+)/);
-
-      if (startMatch) {
-        currentStart = parseFloat(startMatch[1]);
-      } else if (endMatch && currentStart !== null) {
-        pauses.push({ start: currentStart, end: parseFloat(endMatch[1]) });
-        currentStart = null;
+      if (!response.ok) {
+        const errorData = await response.json();
+        throw new Error(errorData.error || "فشلت المعالجة");
       }
-    });
 
-    // 3. Create filter for segments
-    // Get total duration first
-    let duration = 0;
-    ffmpeg.on("log", ({ message }) => {
-      const durMatch = message.match(/Duration: ([\d:.]+)/);
-      if (durMatch) {
-        const parts = durMatch[1].split(':');
-        duration = parseInt(parts[0]) * 3600 + parseInt(parts[1]) * 60 + parseFloat(parts[2]);
-      }
-    });
-    await ffmpeg.exec(["-i", finalInputName, "-hide_banner"]);
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
 
-    const segments: { start: number; end: number }[] = [];
-    let lastEnd = 0;
-
-    pauses.forEach(pause => {
-      if (pause.start > lastEnd) {
-        segments.push({ start: lastEnd, end: pause.start });
-      }
-      lastEnd = pause.end;
-    });
-
-    if (lastEnd < duration) {
-      segments.push({ start: lastEnd, end: duration });
-    }
-
-    if (segments.length === 0) {
-      setStatus("لم يتم العثور على صمت كافٍ للقص.");
+      setOutputVideo(url);
+      setProgress(100);
+      setStatus("تمت المهمة بنجاح!");
+    } catch (error: any) {
+      console.error(error);
+      setStatus(`حدث خطأ: ${error.message}`);
+    } finally {
       setProcessing(false);
-      return;
     }
-
-    // Build the select filter
-    let selectFilter = "";
-    let selectAudioFilter = "";
-
-    segments.forEach((seg, i) => {
-      selectFilter += `between(t,${seg.start},${seg.end})`;
-      selectAudioFilter += `between(t,${seg.start},${seg.end})`;
-      if (i < segments.length - 1) {
-        selectFilter += "+";
-        selectAudioFilter += "+";
-      }
-    });
-
-    setStatus("جاري معالجة الفيديو النهائي...");
-    await ffmpeg.exec([
-      "-i", finalInputName,
-      "-vf", `select='${selectFilter}',setpts=N/FRAME_RATE/TB`,
-      "-af", `aselect='${selectAudioFilter}',asetpts=N/SR/TB`,
-      outputName
-    ]);
-
-    const data = await ffmpeg.readFile(outputName);
-    const url = URL.createObjectURL(new Blob([(data as any).buffer], { type: `video/${ext}` }));
-
-    setOutputVideo(url);
-    setProcessing(false);
-    setStatus("تمت المهمة بنجاح!");
   };
 
   const reset = () => {

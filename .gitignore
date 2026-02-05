@@ -10,6 +10,9 @@
 !.yarn/releases
 !.yarn/versions
 
+# Temp folder
+tmp/
+
 # testing
 /coverage
 
