@@ -24,30 +24,11 @@ export default function Home() {
   const [progress, setProgress] = useState(0);
   const [status, setStatus] = useState("");
   const [outputVideo, setOutputVideo] = useState<string | null>(null);
-  const [aiProgress, setAiProgress] = useState("");
   const ffmpegRef = useRef<FFmpeg | null>(null);
-  const workerRef = useRef<Worker | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
     load();
-    // Initialize AI Worker
-    workerRef.current = new Worker("/worker.js", {
-      type: "module",
-    });
-
-    workerRef.current.onmessage = (e) => {
-      const { status, message } = e.data;
-      if (status === "loading" || status === "processing") {
-        setAiProgress(message);
-      } else if (status === "error") {
-        setAiProgress(`خطأ في الذكاء الاصطناعي: ${message}`);
-      }
-    };
-
-    return () => {
-      workerRef.current?.terminate();
-    };
   }, []);
 
   const load = async () => {
@@ -124,25 +105,14 @@ export default function Home() {
       finalInputName = mergedName;
     }
 
-    // 1. Detect silence and get duration
-    setStatus("جاري تحليل الفيديو والبحث عن الصمت...");
+    // 1. Detect silence
+    setStatus("جاري البحث عن مناطق الصمت...");
     let silenceData: string[] = [];
-    let videoDuration = 0;
-
-    const logHandler = ({ message }: { message: string }) => {
-      // Capture silence data
+    ffmpeg.on("log", ({ message }) => {
       if (message.includes("silence_start") || message.includes("silence_end")) {
         silenceData.push(message);
       }
-      // Capture duration during the same pass
-      const durMatch = message.match(/Duration: ([\d:.]+)/);
-      if (durMatch) {
-        const parts = durMatch[1].split(':');
-        videoDuration = parseInt(parts[0]) * 3600 + parseInt(parts[1]) * 60 + parseFloat(parts[2]);
-      }
-    };
-
-    ffmpeg.on("log", logHandler);
+    });
 
     // We use a low threshold for silence detection
     await ffmpeg.exec([
@@ -151,86 +121,6 @@ export default function Home() {
       "-f", "null",
       "-"
     ]);
-
-    // Remove the listener immediately
-    ffmpeg.off("log", logHandler);
-
-    // 1.5 AI Repetition Detection
-    setStatus("جاري تحليل الكلام وحذف التكرار...");
-    setAiProgress("جاري استخراج الصوت للتحليل...");
-
-    // Extract audio for AI (16kHz mono WAV)
-    const voiceWav = "voice.wav";
-    await ffmpeg.exec([
-      "-i", finalInputName,
-      "-ar", "16000",
-      "-ac", "1",
-      "-c:a", "pcm_s16le",
-      voiceWav
-    ]);
-    const wavData = await ffmpeg.readFile(voiceWav);
-    const wavBlob = new Blob([(wavData as any).buffer], { type: "audio/wav" });
-
-    // Convert blob to Float32Array for Transformers.js
-    const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
-    const arrayBuffer = await wavBlob.arrayBuffer();
-    const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
-    const float32Array = audioBuffer.getChannelData(0);
-    audioContext.close();
-
-    // Send to worker
-    const transcriptionPromise = new Promise<{ chunks: { text: string; timestamp: [number, number] }[] }>((resolve, reject) => {
-      const worker = workerRef.current;
-      if (!worker) return reject("Worker not initialized");
-
-      const handleMessage = (e: MessageEvent) => {
-        const { status, output, message } = e.data;
-        if (status === "done") {
-          worker.removeEventListener("message", handleMessage);
-          resolve(output);
-        } else if (status === "error") {
-          worker.removeEventListener("message", handleMessage);
-          reject(message);
-        }
-      };
-      worker.addEventListener("message", handleMessage);
-      worker.postMessage({ audio: float32Array, language: "arabic" });
-    });
-
-    const aiOutput = await transcriptionPromise;
-    console.log("AI Transcription Result:", aiOutput);
-    setAiProgress("جاري التعرف على التكرارات...");
-
-    // Repetition detection algorithm
-    const aiPauses: { start: number; end: number }[] = [];
-    const chunks = aiOutput.chunks;
-
-    console.log("--- AI Debug: Repetition Detection ---");
-    for (let i = 0; i < chunks.length - 1; i++) {
-      const current = chunks[i];
-      const next = chunks[i + 1];
-
-      const cleanText = (t: string) => t.trim().toLowerCase()
-        .replace(/[.,!?;،؟]/g, "") // Added Arabic punctuation
-        .replace(/[\u064B-\u065F]/g, ""); // Remove Arabic diacritics (tashkeel)
-      const currentText = cleanText(current.text);
-      const nextText = cleanText(next.text);
-
-      // If current word is the same as next word and they are close in time
-      if (currentText && nextText && currentText === nextText) {
-        const timeDiff = next.timestamp[0] - current.timestamp[1];
-        if (timeDiff < 2.0) { // If pause is less than 2 seconds, it's likely a stutter/correction
-          console.log(`Detected Repetition: "${currentText}" at ${current.timestamp[0]}s -> ${next.timestamp[0]}s (Pause: ${timeDiff.toFixed(2)}s)`);
-          aiPauses.push({
-            start: current.timestamp[0],
-            end: next.timestamp[0]
-          });
-        }
-      }
-    }
-    console.log(`--- AI Debug: Found ${aiPauses.length} repetitions ---`);
-
-    setAiProgress(`تم اكتشاف ${aiPauses.length} تكرار.`);
 
     // 2. Parse silence data
     setStatus("جاري قص الأجزاء الصامتة...");
@@ -250,57 +140,37 @@ export default function Home() {
       }
     });
 
-    // Merge AI pauses into main pauses
-    aiPauses.forEach(aiPause => {
-      // Only add if not already covered by silence detection
-      const exists = pauses.some(p => aiPause.start >= p.start && aiPause.end <= p.end);
-      if (!exists) {
-        pauses.push(aiPause);
+    // 3. Create filter for segments
+    // Get total duration first
+    let duration = 0;
+    ffmpeg.on("log", ({ message }) => {
+      const durMatch = message.match(/Duration: ([\d:.]+)/);
+      if (durMatch) {
+        const parts = durMatch[1].split(':');
+        duration = parseInt(parts[0]) * 3600 + parseInt(parts[1]) * 60 + parseFloat(parts[2]);
       }
     });
-
-    // Sort pauses by start time
-    pauses.sort((a, b) => a.start - b.start);
-
-    // Merge overlapping pauses
-    const mergedPauses: { start: number; end: number }[] = [];
-    if (pauses.length > 0) {
-      let current = { ...pauses[0] };
-      for (let i = 1; i < pauses.length; i++) {
-        if (pauses[i].start <= current.end) {
-          current.end = Math.max(current.end, pauses[i].end);
-        } else {
-          mergedPauses.push(current);
-          current = { ...pauses[i] };
-        }
-      }
-      mergedPauses.push(current);
-    }
+    await ffmpeg.exec(["-i", finalInputName, "-hide_banner"]);
 
     const segments: { start: number; end: number }[] = [];
     let lastEnd = 0;
 
-    mergedPauses.forEach(pause => {
+    pauses.forEach(pause => {
       if (pause.start > lastEnd) {
         segments.push({ start: lastEnd, end: pause.start });
       }
       lastEnd = pause.end;
     });
 
-    if (lastEnd < videoDuration) {
-      segments.push({ start: lastEnd, end: videoDuration });
+    if (lastEnd < duration) {
+      segments.push({ start: lastEnd, end: duration });
     }
 
-    // Safety: ignore cuts if they result in 0 duration
-    const totalOutputDuration = segments.reduce((sum, seg) => sum + (seg.end - seg.start), 0);
-    if (segments.length === 0 || totalOutputDuration < 0.1) {
-      setStatus("تنبيه: ناتج المعالجة فارغ، يرجى التحقق من الفيديو.");
-      setAiProgress("فشل في استخراج مقاطع صالحة.");
+    if (segments.length === 0) {
+      setStatus("لم يتم العثور على صمت كافٍ للقص.");
       setProcessing(false);
       return;
     }
-
-    setStatus(`جاري المعالجة النهائية لـ ${segments.length} مقطع...`);
 
     // Build the select filter
     let selectFilter = "";
@@ -337,7 +207,6 @@ export default function Home() {
     setOutputVideo(null);
     setStatus("");
     setProgress(0);
-    setAiProgress("");
   };
 
   return (
@@ -449,20 +318,12 @@ export default function Home() {
 
                     {processing ? (
                       <div className="p-6 glass-dark rounded-2xl space-y-6 border border-blue-500/20">
-                        <div className="flex flex-col gap-4">
-                          <div className="flex justify-between items-center text-sm">
-                            <span className="text-blue-400 font-bold flex items-center gap-3">
-                              <Loader2 size={20} className="animate-spin" />
-                              {status}
-                            </span>
-                            <span className="text-zinc-400 bg-zinc-900 px-3 py-1 rounded-full font-mono">{progress}%</span>
-                          </div>
-                          {aiProgress && (
-                            <div className="flex items-center gap-3 p-3 bg-purple-500/10 rounded-xl border border-purple-500/20">
-                              <Zap size={16} className="text-purple-400" />
-                              <span className="text-xs text-purple-300 font-medium">{aiProgress}</span>
-                            </div>
-                          )}
+                        <div className="flex justify-between items-center text-sm">
+                          <span className="text-blue-400 font-bold flex items-center gap-3">
+                            <Loader2 size={20} className="animate-spin" />
+                            {status}
+                          </span>
+                          <span className="text-zinc-400 bg-zinc-900 px-3 py-1 rounded-full font-mono">{progress}%</span>
                         </div>
                         <div className="h-4 w-full bg-zinc-900/50 rounded-full overflow-hidden p-1">
                           <motion.div
