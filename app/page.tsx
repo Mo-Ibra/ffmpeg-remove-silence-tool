@@ -157,7 +157,7 @@ export default function Home() {
             <div className="glass p-1">
               <div className="bg-zinc-950/40 rounded-[1.9rem] p-8">
                 {!video ? (
-                  <label className="flex flex-col items-center justify-center w-full aspect-video upload-area rounded-[1.5rem] cursor-pointer group bg-zinc-900/20">
+                  <label className="flex flex-col items-center justify-center w-full aspect-video upload-area rounded-3xl cursor-pointer group bg-zinc-900/20">
                     <div className="flex flex-col items-center justify-center text-center px-4">
                       <div className="p-5 mb-6 glass rounded-2xl text-zinc-500 group-hover:text-blue-500 group-hover:scale-110 transition-all duration-500">
                         <Upload size={48} />
